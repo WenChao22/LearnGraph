@@ -31,6 +31,14 @@ import { Progress } from "@/components/ui/progress";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { downloadJsonFile, LEARNING_STATUS_LABEL } from "./graph-workspace-model";
 
+const LEARNING_STAGE_LABEL: Record<string, string> = {
+  measure: "Measure · 测底",
+  plan: "Plan · 规划",
+  teach: "Teach · 分步教学",
+  practice: "Practice · 独立练习",
+  mastered: "已掌握",
+};
+
 export function CapabilityGraphPage() {
   useUiLocale();
   const { workspaceId = "" } = useParams();
@@ -231,6 +239,13 @@ export function CapabilityGraphPage() {
                   <p className="mt-2 text-xs text-muted-foreground">
                     置信度 {Math.round(learningState.data.confidence * 100)}% ·{" "}
                     {learningState.data.evidence_count} 条证据
+                    {learningState.data.learning_stage && (
+                      <>
+                        {" · "}
+                        {LEARNING_STAGE_LABEL[learningState.data.learning_stage] ??
+                          learningState.data.learning_stage}
+                      </>
+                    )}
                   </p>
                 </div>
                 {learningState.data.misconceptions.length > 0 && (

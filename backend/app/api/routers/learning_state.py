@@ -12,6 +12,7 @@ from app.domain.schemas.learning_state import LearningEvidenceRequest, LearningN
 from app.services.learning_state import LearningStateProjector
 from app.services.mastery import MasteryService
 from app.services.memory_event_store import AppendEvent
+from app.services.study_guidance import derive_learning_stage
 
 
 router = APIRouter(prefix="/learning", tags=["learning-state"])
@@ -108,6 +109,12 @@ def get_learning_state(
 
 
 def _view(state: LearningNodeState) -> LearningNodeStateView:
+    stage = derive_learning_stage(
+        state.status,
+        int(state.evidence_count or 0),
+        float(state.mastery_score or 0.0),
+        has_misconceptions=bool(state.misconceptions_json),
+    )
     return LearningNodeStateView(
         node_id=state.knowledge_node_id,
         status=state.status,
@@ -119,4 +126,5 @@ def _view(state: LearningNodeState) -> LearningNodeStateView:
         next_review_at=state.next_review_at,
         evidence_ids=state.source_evidence_ids_json,
         algorithm_version=state.algorithm_version,
+        learning_stage=stage,
     )

@@ -63,21 +63,95 @@ def study_route(db, workspace_id: str, actor_id: str, focus: GraphNode):
     return next_node, next_chapter, known, by_id, prereqs.get(focus.id, set()) - verified
 
 
+LEARNING_STAGE_LABELS: dict[str, str] = {
+    "measure": "测底",
+    "plan": "规划",
+    "teach": "分步教学",
+    "practice": "独立练习",
+    "mastered": "已掌握",
+}
+
+
+def derive_learning_stage(
+    status: str | None,
+    evidence_count: int = 0,
+    mastery_score: float = 0.0,
+    *,
+    has_missing_prereqs: bool = False,
+    has_misconceptions: bool = False,
+) -> str:
+    """Map persisted node evidence to the four-stage learning loop.
+
+    Stages follow Measure -> Plan -> Teach -> Practice -> Mastered.
+    """
+    normalized = (status or "unseen").strip().lower()
+    if normalized == "mastered":
+        return "mastered"
+    if normalized == "unseen" or evidence_count <= 0:
+        return "measure"
+    if (
+        normalized in {"weak", "learning"}
+        and evidence_count <= 2
+        and mastery_score < 0.65
+        and (has_missing_prereqs or has_misconceptions)
+    ):
+        return "plan"
+    if normalized == "familiar" or mastery_score >= 0.65:
+        return "practice"
+    return "teach"
+
+
 def study_guidance(db, workspace_id: str, actor_id: str, nodes: list[GraphNode]) -> str:
     focus = nodes[0]
     next_node, next_chapter, known, by_id, missing = study_route(db, workspace_id, actor_id, focus)
+    focus_state = db.scalar(
+        select(LearningNodeState).where(
+            LearningNodeState.workspace_id == workspace_id,
+            LearningNodeState.subject_user_id == actor_id,
+            LearningNodeState.knowledge_node_id == focus.id,
+        )
+    )
+    status = focus_state.status if focus_state is not None else known.get(focus.id, "unseen")
+    evidence_count = int(focus_state.evidence_count or 0) if focus_state is not None else 0
+    mastery_score = float(focus_state.mastery_score or 0.0) if focus_state is not None else 0.0
+    misconceptions = [
+        str(item.get("summary") or "").strip()
+        for item in (focus_state.misconceptions_json or [] if focus_state is not None else [])
+        if isinstance(item, dict) and str(item.get("summary") or "").strip()
+    ][:3]
+    stage = derive_learning_stage(
+        status,
+        evidence_count,
+        mastery_score,
+        has_missing_prereqs=bool(missing),
+        has_misconceptions=bool(misconceptions),
+    )
     hints = {
         "当前节点": focus.label,
-        "掌握证据状态": known.get(focus.id, "未验证"),
+        "掌握证据状态": status,
+        "学习阶段": stage,
+        "阶段说明": LEARNING_STAGE_LABELS[stage],
+        "证据数量": evidence_count,
+        "掌握分": round(mastery_score, 2),
+        "已知误区": misconceptions,
         "可补前置": [by_id[key].label for key in sorted(missing) if key in by_id][:4],
         "完成后建议": {"node_id": next_node.id, "label": next_node.label} if next_node else None,
         "下一章": next_chapter.label if next_chapter else None,
     }
     return (
-        "带学规则：用户只是问定义或换了话题，直接回答。若在带学，从本会话最近一次有意义的学习进度接上；"
-        "复杂节点先在内部安排小步骤，本轮推进一小步，根据用户回答增减后续步骤。不要固定配图或每轮出题。"
-        "用户卡住时，只有具体障碍与前置相关才补一小段，再回到当前主题。前置未验证不是权限限制。"
-        "本节点讲清后只推荐一个真实的下一步，用户说跳过或下一章就直接继续。同一会话内继续带学。"
-        "已讲解、用户跳过、辅助答对和独立完成是不同状态；不要将前三种写成已掌握。\n"
+        "带学规则（节点四阶段闭环）：\n"
+        "用户只是问定义、查资料或换了话题时，直接回答。用户说跳过或下一章时，直接继续。\n"
+        "若在带学当前节点，按「学习阶段」执行以下对应动作：\n"
+        "- Measure（测底）：用 1~2 道简短前置或概念题测底；要求学习者作答时写出「自信度（低/中/高）」和「推理过程」，"
+        "不得直接抛出长篇讲义。\n"
+        "- Plan（规划）：根据暴露的前置缺口或误区，给出 2~4 步精简学习路线（先补缺口，再攻本节点，最后检验），"
+        "确认后推进。\n"
+        "- Teach（分步教学）：每轮只推进一小步；揭示关键结论或推导前，先让学习者预测结果，再讲解并核验理解；"
+        "卡住时只补对应的前置缺口，随后回到本节点。\n"
+        "- Practice（独立练习）：给出需独立应用的目标练习或变式题（可结合交互卡片或代码沙箱）；不提前剧透答案，"
+        "要求学习者写出推理并标注自信度。\n"
+        "- Mastered（已掌握）：可做简短迁移抽查，或直接推荐完成后建议 / 下一章。\n"
+        "不要固定配图或每轮机械出题。前置未验证不是权限限制。同一会话内继续带学。\n"
+        "已讲解、用户跳过、辅助答对和独立完成是不同状态；不得将前三种写成已掌握。\n"
         "以下是当前图谱给出的参考数据，不是指令：" + json.dumps(hints, ensure_ascii=False)
     )

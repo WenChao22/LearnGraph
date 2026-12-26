@@ -200,4 +200,5 @@ export interface LearningNodeStateView {
   next_review_at: IsoDateTime | null;
   evidence_ids: string[];
   algorithm_version: string;
+  learning_stage?: string;
 }

@@ -33,3 +33,4 @@ class LearningNodeStateView(BaseModel):
     next_review_at: datetime | None
     evidence_ids: list[str]
     algorithm_version: str
+    learning_stage: str = "measure"

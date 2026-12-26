@@ -448,6 +448,7 @@ export function SideConversationRail({
   const acpSession = useACPSession({
     workspaceId,
     sessionId: activeSessionId,
+    enableAutoDefault: true,
     ensureSessionId: ensureRailACPSessionId,
     setLocalMessages: setRailACPMessages,
     onTurnFinished: (targetSessionId) => {
@@ -460,8 +461,9 @@ export function SideConversationRail({
   const { canSend, pending: modelsPending, control: modelControl, persistComposerPrefs, requestPreferences } =
     useRailConversationModel(workspaceId, activeSessionId || currentSessionId || "", activeSessionId, (selectedSession ?? currentSession)?.model_snapshot, {
       groups: acpSession.modelGroups,
-      providerId: acpSession.binding ? 'acp:' + acpSession.binding.acp_agent_id : '',
+      providerId: acpSession.activeAgentId ? 'acp:' + acpSession.activeAgentId : '',
       modelId: acpSession.selectedModelId,
+      modelLabel: acpSession.selectedModelLabel,
       active: acpSession.isActive,
       busy: acpSession.attaching || acpSession.detaching || acpSession.isStreaming,
       onSelect: async (providerId, modelId) => {
@@ -471,7 +473,7 @@ export function SideConversationRail({
         }
         return !acpSession.isActive || acpSession.detach();
       },
-      extraContent: acpSession.isActive ? <ACPSessionBar
+      extraContent: acpSession.binding ? <ACPSessionBar
         agents={acpSession.approvedAgents} binding={acpSession.binding}
         showEngine={false} showModel={false}
         isStreaming={acpSession.isStreaming} attaching={acpSession.attaching}

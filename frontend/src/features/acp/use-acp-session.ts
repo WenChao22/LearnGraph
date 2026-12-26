@@ -17,9 +17,11 @@ import {
   type ACPSessionBinding,
   type ACPSlashCommand,
 } from '@/api/acp'
+import { listProviders } from '@/api/providers'
 import { applyStreamUpdates } from '@/features/chat/chat-stream-updates'
 import { tx as translateUi } from '@/lib/i18n'
 import { workspaceQueryKey } from '@/lib/query-keys'
+import { isModelProvider } from '@/types/providers'
 import type { Message, MessagePart, Session } from '@/types/sessions'
 import {
   ACP_DEFAULT_MODEL_ID,
@@ -35,6 +37,56 @@ export interface UseACPSessionOptions {
   setLocalMessages: Dispatch<SetStateAction<Message[]>>
   onTurnFinished?: (targetSessionId: string) => void
   onSessionTitleUpdated?: (targetSessionId: string, title: string) => void
+  /** Auto-select remembered ACP agent or fall back to approved ACP when no HTTP model providers exist. */
+  enableAutoDefault?: boolean
+}
+
+interface StoredACPPreference {
+  agentId: string
+  modelId: string
+}
+
+function acpPrefStorageKey(workspaceId: string): string {
+  return `learngraph:acp-default:${workspaceId}`
+}
+
+function readStoredACPPreference(workspaceId: string): StoredACPPreference | null {
+  if (!workspaceId || typeof window === 'undefined') return null
+  try {
+    const raw = window.localStorage.getItem(acpPrefStorageKey(workspaceId))
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<StoredACPPreference> | null
+    if (parsed && typeof parsed.agentId === 'string' && parsed.agentId.trim()) {
+      return {
+        agentId: parsed.agentId.trim(),
+        modelId: typeof parsed.modelId === 'string' && parsed.modelId.trim()
+          ? parsed.modelId.trim()
+          : ACP_DEFAULT_MODEL_ID,
+      }
+    }
+  } catch {
+    // Ignore storage read errors in restricted environments.
+  }
+  return null
+}
+
+function writeStoredACPPreference(workspaceId: string, pref: StoredACPPreference | null): void {
+  if (!workspaceId || typeof window === 'undefined') return
+  try {
+    if (!pref) window.localStorage.removeItem(acpPrefStorageKey(workspaceId))
+    else window.localStorage.setItem(acpPrefStorageKey(workspaceId), JSON.stringify(pref))
+  } catch {
+    // Ignore storage write errors in restricted environments.
+  }
+}
+
+function defaultModelForAgent(agent: ACPAgent): string {
+  const cached = agent.capabilities_json?.session_models
+  if (typeof cached?.current_model === 'string' && cached.current_model.trim()) {
+    return cached.current_model.trim()
+  }
+  const first = cached?.models?.find((item) => typeof item?.id === 'string' && item.id.trim())
+  return first ? first.id.trim() : ACP_DEFAULT_MODEL_ID
 }
 
 interface ACPTurn {
@@ -72,9 +124,14 @@ export function useACPSession({
   setLocalMessages,
   onTurnFinished,
   onSessionTitleUpdated,
+  enableAutoDefault = false,
 }: UseACPSessionOptions) {
   const queryClient = useQueryClient()
   const [localBinding, setLocalBinding] = useState<ACPSessionBinding | null>(null)
+  const [storedPref, setStoredPref] = useState<StoredACPPreference | null>(() =>
+    enableAutoDefault ? readStoredACPPreference(workspaceId) : null,
+  )
+  const [explicitlyDetachedScope, setExplicitlyDetachedScope] = useState<string | null>(null)
   const [isStreaming, setIsStreaming] = useState(false)
   const [attaching, setAttaching] = useState(false)
   const [detachingScope, setDetachingScope] = useState<string | null>(null)
@@ -99,12 +156,23 @@ export function useACPSession({
     staleTime: 30_000,
   })
 
+  const providersQuery = useQuery({
+    queryKey: workspaceQueryKey(workspaceId, 'providers'),
+    queryFn: listProviders,
+    enabled: Boolean(workspaceId && enableAutoDefault),
+    staleTime: 30_000,
+  })
+
   const bindingQuery = useQuery({
     queryKey: workspaceQueryKey(workspaceId, 'acp-binding', sessionId ?? 'new'),
     queryFn: ({ signal }) => getACPSessionBinding(sessionId!, { signal }),
     enabled: Boolean(workspaceId && sessionId),
     staleTime: 15_000,
   })
+
+  useEffect(() => {
+    setStoredPref(enableAutoDefault ? readStoredACPPreference(workspaceId) : null)
+  }, [enableAutoDefault, workspaceId])
 
   useEffect(() => {
     setLocalBinding(null)
@@ -128,15 +196,62 @@ export function useACPSession({
   const binding: ACPSessionBinding | null = visibleLocalBinding ?? bindingQuery.data ?? null
 
   const bindingPending = Boolean(sessionId) && bindingQuery.isPending && visibleLocalBinding === null
-  const activeAgent: ACPAgent | null = binding
-    ? (approvedAgents.find((a) => a.id === binding.acp_agent_id) ??
-        (agentsQuery.data ?? []).find((a) => a.id === binding.acp_agent_id) ??
+  const hasNativeModelProvider = (providersQuery.data ?? []).some(
+    (provider) => provider.enabled && provider.remote_capability && isModelProvider(provider),
+  )
+
+  const pendingSelection: StoredACPPreference | null = (() => {
+    if (!enableAutoDefault || binding !== null || bindingPending || explicitlyDetachedScope === scope) {
+      return null
+    }
+    if (approvedAgents.length === 0) return null
+    if (!sessionId && storedPref) {
+      const remembered = approvedAgents.find((agent) => agent.id === storedPref.agentId)
+      if (remembered) {
+        const cachedModels = remembered.capabilities_json?.session_models?.models ?? []
+        const validModel =
+          storedPref.modelId === ACP_DEFAULT_MODEL_ID ||
+          cachedModels.length === 0 ||
+          cachedModels.some((item) => item.id === storedPref.modelId)
+        return {
+          agentId: remembered.id,
+          modelId: validModel ? storedPref.modelId : defaultModelForAgent(remembered),
+        }
+      }
+    }
+    if (!providersQuery.isPending && !hasNativeModelProvider) {
+      const preferred =
+        approvedAgents.find((agent) => (agent.capabilities_json?.session_models?.models?.length ?? 0) > 0) ??
+        approvedAgents[0]
+      return {
+        agentId: preferred.id,
+        modelId: defaultModelForAgent(preferred),
+      }
+    }
+    return null
+  })()
+
+  const activeAgentId = binding?.acp_agent_id ?? pendingSelection?.agentId ?? ''
+  const activeAgent: ACPAgent | null = activeAgentId
+    ? (approvedAgents.find((a) => a.id === activeAgentId) ??
+        (agentsQuery.data ?? []).find((a) => a.id === activeAgentId) ??
         null)
     : null
 
-  const isActive = binding !== null
+  const isActive = binding !== null || pendingSelection !== null
   const modelGroups = buildACPModelGroups(approvedAgents, binding)
-  const selectedModelId = getACPSelectedModelId(binding)
+  const selectedModelId = binding
+    ? getACPSelectedModelId(binding)
+    : (pendingSelection?.modelId ?? '')
+  const selectedModelLabel = (() => {
+    if (!selectedModelId) return ''
+    if (selectedModelId === ACP_DEFAULT_MODEL_ID) {
+      return translateUi('代理默认模型', 'Agent default model')
+    }
+    const group = modelGroups.find((item) => item.id === `acp:${activeAgentId}`)
+    const match = group?.models.find((item) => item.id === selectedModelId)
+    return match?.label || selectedModelId
+  })()
 
   const syncSessionTitle = useCallback(
     (targetSessionId: string, title: string) => {
@@ -197,7 +312,16 @@ export function useACPSession({
   )
 
   const detach = useCallback(async () => {
-    if (!binding || detachingRef.current || attachingRef.current || modelSelectionRef.current) return false
+    if (detachingRef.current || attachingRef.current || modelSelectionRef.current) return false
+    if (!binding) {
+      if (!pendingSelection) return false
+      if (enableAutoDefault) {
+        writeStoredACPPreference(workspaceId, null)
+        setStoredPref(null)
+      }
+      setExplicitlyDetachedScope(scope)
+      return true
+    }
     const targetId = binding.chat_session_id
     const bindingKey = workspaceQueryKey(workspaceId, 'acp-binding', targetId)
     const revisionKey = JSON.stringify(bindingKey)
@@ -216,6 +340,11 @@ export function useACPSession({
         await queryClient.cancelQueries({ queryKey: bindingKey, exact: true })
         queryClient.setQueryData(bindingKey, null)
         void queryClient.invalidateQueries({ queryKey: bindingKey, exact: true, refetchType: 'none' })
+        if (enableAutoDefault) {
+          writeStoredACPPreference(workspaceId, null)
+          setStoredPref(null)
+        }
+        setExplicitlyDetachedScope(scope)
         if (currentScopeRef.current === scope) {
           setLocalBinding(null)
           setPendingPermissions([])
@@ -240,7 +369,7 @@ export function useACPSession({
       detachingRef.current = null
       setDetachingScope(null)
     }
-  }, [binding, queryClient, scope, workspaceId])
+  }, [binding, enableAutoDefault, pendingSelection, queryClient, scope, workspaceId])
 
   const updateConfig = useCallback(
     async (patch: ACPConfigPatch) => {
@@ -300,6 +429,12 @@ export function useACPSession({
           await confirmBinding(targetBinding)
         }
         if (modelId === ACP_DEFAULT_MODEL_ID || getACPSelectedModelId(targetBinding) === modelId) {
+          setExplicitlyDetachedScope(null)
+          if (enableAutoDefault) {
+            const pref = { agentId, modelId: getACPSelectedModelId(targetBinding) }
+            writeStoredACPPreference(workspaceId, pref)
+            setStoredPref(pref)
+          }
           if (currentScopeRef.current === scope || currentScopeRef.current === JSON.stringify([workspaceId, targetId])) setError(null)
           return true
         }
@@ -318,6 +453,12 @@ export function useACPSession({
         if (getACPSelectedModelId(updated) !== modelId) {
           throw new Error(translateUi('ACP 代理未确认切换到所选模型。', 'The ACP agent did not confirm the selected model.'))
         }
+        setExplicitlyDetachedScope(null)
+        if (enableAutoDefault) {
+          const pref = { agentId, modelId }
+          writeStoredACPPreference(workspaceId, pref)
+          setStoredPref(pref)
+        }
         if (currentScopeRef.current === scope || currentScopeRef.current === JSON.stringify([workspaceId, targetId])) setError(null)
         return true
       } catch (err) {
@@ -332,13 +473,50 @@ export function useACPSession({
         setAttachingAgentId(null)
       }
     },
-    [approvedAgents, binding, ensureSessionId, queryClient, scope, sessionId, syncBinding, workspaceId],
+    [approvedAgents, binding, enableAutoDefault, ensureSessionId, queryClient, scope, sessionId, syncBinding, workspaceId],
   )
 
   const sendPrompt = useCallback(
     async (content: string, contextBlocks: Array<Record<string, unknown>> = []) => {
-      if (!binding || !content.trim() || isStreaming || activeTurnRef.current || detachingRef.current || modelSelectionRef.current) return false
-      const targetSessionId = binding.chat_session_id
+      if ((!binding && !pendingSelection) || !content.trim() || isStreaming || activeTurnRef.current || detachingRef.current || modelSelectionRef.current) return false
+      let activeBinding = binding
+      if (!activeBinding && pendingSelection) {
+        attachingRef.current = true
+        setAttaching(true)
+        setAttachingAgentId(pendingSelection.agentId)
+        setError(null)
+        try {
+          const createdId = sessionId ?? (await ensureSessionId())
+          if (!sessionId) justCreatedSessionRef.current = createdId
+          let attached = await attachACPSession(createdId, { agent_id: pendingSelection.agentId })
+          if (
+            pendingSelection.modelId !== ACP_DEFAULT_MODEL_ID &&
+            getACPSelectedModelId(attached) !== pendingSelection.modelId
+          ) {
+            const modelConfig = attached.config_options_json.find((option) => option.id === 'model')
+            const flattened = flattenConfigOptionChoices(modelConfig?.options)
+            const canApply = !flattened.length || flattened.some((item) => item.value === pendingSelection.modelId)
+            if (canApply) {
+              const patch: ACPConfigPatch = modelConfig
+                ? { config_id: modelConfig.id, value: pendingSelection.modelId }
+                : { model_id: pendingSelection.modelId }
+              attached = await updateACPSessionConfig(attached.chat_session_id, patch)
+            }
+          }
+          syncBinding(attached, createdId)
+          activeBinding = attached
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err))
+          return false
+        } finally {
+          attachingRef.current = false
+          setAttaching(false)
+          setAttachingAgentId(null)
+        }
+      }
+      if (!activeBinding) return false
+      const targetSessionId = activeBinding.chat_session_id
+      const turnScope = JSON.stringify([workspaceId, targetSessionId])
       const nowIso = new Date().toISOString()
       const tempUserId = `acp-user-${Date.now()}`
       let assistantId = `acp-asst-${Date.now()}`
@@ -374,8 +552,10 @@ export function useACPSession({
       setIsStreaming(true)
       setError(null)
       const controller = new AbortController()
-      const turn: ACPTurn = { controller, sessionId: targetSessionId, workspaceId, scope }
+      const turn: ACPTurn = { controller, sessionId: targetSessionId, workspaceId, scope: turnScope }
       activeTurnRef.current = turn
+      const isViewingTurn = () =>
+        currentScopeRef.current === turn.scope || (!sessionId && currentScopeRef.current === scope)
       const matchesAssistant = (message: Message) =>
         message.id === assistantId && message.session_id === targetSessionId && message.workspace_id === workspaceId
 
@@ -409,7 +589,7 @@ export function useACPSession({
           }
 
           if (type === 'acp.permission_request' && data.request_id) {
-            if (currentScopeRef.current !== turn.scope) continue
+            if (!isViewingTurn()) continue
             setPendingPermissions((prev) =>
               prev.some((p) => p.request_id === data.request_id)
                 ? prev
@@ -427,12 +607,12 @@ export function useACPSession({
           }
 
           if (type === 'acp.session_meta' && data.key) {
-            if (currentScopeRef.current !== turn.scope) continue
+            if (!isViewingTurn()) continue
             const metaKey = data.key
             const metaValue = data.value
             const applyMeta = (prev: ACPSessionBinding | null): ACPSessionBinding | null => {
-              if (currentScopeRef.current !== turn.scope || controller.signal.aborted) return prev
-              const base = prev ?? binding
+              if (!isViewingTurn() || controller.signal.aborted) return prev
+              const base = prev ?? activeBinding
               if (!base) return prev
               const next: ACPSessionBinding = { ...base }
               if (metaKey === 'available_commands' && Array.isArray(metaValue)) {
@@ -487,7 +667,7 @@ export function useACPSession({
         return true
       } catch (err) {
         const aborted = controller.signal.aborted || (err as { name?: string })?.name === 'AbortError'
-        if (!aborted && currentScopeRef.current === turn.scope) {
+        if (!aborted && isViewingTurn()) {
           setError(err instanceof Error ? err.message : String(err))
         }
         setLocalMessages((current) =>
@@ -512,13 +692,13 @@ export function useACPSession({
           activeTurnRef.current = null
           setIsStreaming(false)
         }
-        if (currentScopeRef.current === turn.scope) {
+        if (isViewingTurn()) {
           setPendingPermissions((current) => current.filter((item) => item.session_id !== targetSessionId))
         }
         onTurnFinished?.(targetSessionId)
       }
     },
-    [binding, isStreaming, onTurnFinished, queryClient, scope, setLocalMessages, syncSessionTitle, workspaceId],
+    [binding, ensureSessionId, isStreaming, onTurnFinished, pendingSelection, queryClient, scope, sessionId, setLocalMessages, syncBinding, syncSessionTitle, workspaceId],
   )
 
   const cancel = useCallback(async () => {
@@ -558,11 +738,13 @@ export function useACPSession({
   return {
     approvedAgents,
     activeAgent,
+    activeAgentId,
     binding,
     bindingPending,
     isActive,
     modelGroups,
     selectedModelId,
+    selectedModelLabel,
     isStreaming,
     attaching,
     detaching,

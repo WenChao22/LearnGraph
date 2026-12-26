@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ListFilter, Plus, Radar, ShieldCheck, ShieldOff, Trash2, PlugZap } from 'lucide-react'
+import { ListFilter, Pencil, Plus, Radar, ShieldCheck, ShieldOff, Sparkles, Trash2, PlugZap } from 'lucide-react'
 import {
   approveACPAgent,
   createACPAgent,
@@ -24,6 +24,34 @@ import { useAuth } from '@/features/auth/auth-context-value'
 import { useI18n } from '@/lib/i18n'
 import { workspaceQueryKey } from '@/lib/query-keys'
 import { SettingsSection } from './settings-primitives'
+
+const ACP_PROVIDER_PRESETS: ReadonlyArray<{
+  agent_key: string
+  display_name: string
+  command: string[]
+  args: string[]
+  envHint?: string
+}> = [
+  { agent_key: 'agy', display_name: 'Antigravity CLI (agy)', command: ['agy'], args: ['acp', '--stdio'] },
+  { agent_key: 'opencode', display_name: 'OpenCode ACP', command: ['opencode'], args: ['acp'] },
+  { agent_key: 'gemini', display_name: 'Gemini CLI (ACP)', command: ['gemini'], args: ['--acp'], envHint: 'GEMINI_API_KEY=' },
+  { agent_key: 'claude-agent-acp', display_name: 'Claude Agent ACP', command: ['claude-agent-acp'], args: [] },
+  { agent_key: 'codex-acp', display_name: 'Codex ACP', command: ['codex-acp'], args: [] },
+]
+
+function parseEnvText(raw: string): Record<string, string> | undefined {
+  const result: Record<string, string> = {}
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const key = trimmed.slice(0, eq).trim()
+    const val = trimmed.slice(eq + 1).trim()
+    if (key) result[key] = val
+  }
+  return Object.keys(result).length > 0 ? result : undefined
+}
 
 function cachedModelCatalog(agent: ACPAgent): Omit<ACPAgentModels, 'agent_id'> | null {
   const cached = agent.capabilities_json?.session_models
@@ -49,6 +77,7 @@ export function ACPAgentsSettings({ embedded = false }: { embedded?: boolean } =
   const [command, setCommand] = useState('')
   const [argsText, setArgsText] = useState('')
   const [defaultCwd, setDefaultCwd] = useState('')
+  const [envText, setEnvText] = useState('')
   const [statusMessage, setStatusMessage] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
@@ -84,9 +113,54 @@ export function ACPAgentsSettings({ embedded = false }: { embedded?: boolean } =
       setCommand('')
       setArgsText('')
       setDefaultCwd('')
+      setEnvText('')
       void refresh()
     },
     onError: (err: Error) => setErrorMessage(err.message),
+  })
+
+  const quickSetupMutation = useMutation({
+    mutationFn: async (item: ACPDetectedAgent) => {
+      const created = await createACPAgent({
+        agent_key: item.agent_key,
+        display_name: item.display_name,
+        command: item.command,
+        args: item.args,
+      })
+      await approveACPAgent(created.id)
+      let probeWarning: string | null = null
+      try {
+        await probeACPAgent(created.id)
+      } catch (err) {
+        probeWarning = err instanceof Error ? err.message : String(err)
+      }
+      let modelCount = 0
+      try {
+        const models = await discoverACPAgentModels(created.id, { noRetry: true })
+        modelCount = models.models.length
+      } catch (err) {
+        if (!probeWarning) probeWarning = err instanceof Error ? err.message : String(err)
+      }
+      return { displayName: item.display_name, modelCount, probeWarning }
+    },
+    onSuccess: ({ displayName, modelCount, probeWarning }) => {
+      if (probeWarning) {
+        setErrorMessage(probeWarning)
+        setStatusMessage(tx(`${displayName} 已添加并审批，请检查认证后重试获取模型`, `${displayName} added and approved. Check auth and retry fetching models.`))
+      } else {
+        setErrorMessage(null)
+        setStatusMessage(
+          modelCount > 0
+            ? tx(`${displayName} 已就绪，获取到 ${modelCount} 个模型`, `${displayName} ready with ${modelCount} model(s)`)
+            : tx(`${displayName} 已就绪`, `${displayName} is ready`),
+        )
+      }
+      void refresh()
+    },
+    onError: (err: Error) => {
+      setErrorMessage(err.message)
+      void refresh()
+    },
   })
 
   const approveMutation = useMutation({
@@ -143,6 +217,7 @@ export function ACPAgentsSettings({ embedded = false }: { embedded?: boolean } =
       command: cmdParts,
       args: argParts,
       default_cwd: defaultCwd.trim() || null,
+      env: parseEnvText(envText),
     })
   }
 
@@ -195,22 +270,38 @@ export function ACPAgentsSettings({ embedded = false }: { embedded?: boolean } =
                       {[...item.command, ...item.args].join(' ')}
                     </div>
                   </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    disabled={added || createMutation.isPending}
-                    onClick={() =>
-                      createMutation.mutate({
-                        agent_key: item.agent_key,
-                        display_name: item.display_name,
-                        command: item.command,
-                        args: item.args,
-                      })
-                    }
-                  >
-                    {added ? tx('已添加', 'Added') : tx('添加', 'Add')}
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      disabled={added || createMutation.isPending || quickSetupMutation.isPending}
+                      onClick={() => quickSetupMutation.mutate(item)}
+                    >
+                      <Sparkles className="mr-1 size-3.5" />
+                      {quickSetupMutation.isPending && quickSetupMutation.variables?.agent_key === item.agent_key
+                        ? tx('配置中…', 'Setting up…')
+                        : added
+                          ? tx('已添加', 'Added')
+                          : tx('一键启用', 'Quick enable')}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={added || createMutation.isPending || quickSetupMutation.isPending}
+                      onClick={() =>
+                        createMutation.mutate({
+                          agent_key: item.agent_key,
+                          display_name: item.display_name,
+                          command: item.command,
+                          args: item.args,
+                        })
+                      }
+                    >
+                      {added ? tx('已添加', 'Added') : tx('添加', 'Add')}
+                    </Button>
+                  </div>
                 </div>
               )
             })}
@@ -219,6 +310,30 @@ export function ACPAgentsSettings({ embedded = false }: { embedded?: boolean } =
 
         {showForm ? (
           <form onSubmit={handleManualCreate} className="grid gap-3 rounded-lg border border-border bg-card p-4 sm:grid-cols-2">
+            <div className="space-y-1.5 sm:col-span-2">
+              <span className="text-xs font-medium text-muted-foreground">{tx('快速预设', 'Quick presets')}</span>
+              <div className="flex flex-wrap gap-1.5">
+                {ACP_PROVIDER_PRESETS.map((preset) => (
+                  <Button
+                    key={preset.agent_key}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs"
+                    disabled={existingKeys.has(preset.agent_key)}
+                    onClick={() => {
+                      setAgentKey(preset.agent_key)
+                      setDisplayName(preset.display_name)
+                      setCommand(preset.command.join(' '))
+                      setArgsText(preset.args.join(' '))
+                      if (preset.envHint && !envText.trim()) setEnvText(preset.envHint)
+                    }}
+                  >
+                    {preset.display_name}
+                  </Button>
+                ))}
+              </div>
+            </div>
             <div className="space-y-1.5">
               <Label htmlFor="acp-agent-key">{tx('标识', 'Key')}</Label>
               <Input id="acp-agent-key" value={agentKey} onChange={(e) => setAgentKey(e.target.value)} required />
@@ -238,6 +353,17 @@ export function ACPAgentsSettings({ embedded = false }: { embedded?: boolean } =
             <div className="space-y-1.5 sm:col-span-2">
               <Label htmlFor="acp-cwd">{tx('默认目录', 'Default directory')}</Label>
               <Input id="acp-cwd" value={defaultCwd} onChange={(e) => setDefaultCwd(e.target.value)} />
+            </div>
+            <div className="space-y-1.5 sm:col-span-2">
+              <Label htmlFor="acp-env">{tx('环境变量（每行 KEY=VALUE，加密保存）', 'Environment variables (KEY=VALUE per line, encrypted)')}</Label>
+              <textarea
+                id="acp-env"
+                rows={2}
+                className="w-full rounded-md border border-input bg-background px-3 py-1.5 font-mono text-xs outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                placeholder="GEMINI_API_KEY=..."
+                value={envText}
+                onChange={(e) => setEnvText(e.target.value)}
+              />
             </div>
             <div className="flex justify-end gap-2 sm:col-span-2">
               <Button type="button" variant="ghost" size="sm" onClick={() => setShowForm(false)}>
@@ -298,6 +424,13 @@ function ACPAgentCard({
   const queryClient = useQueryClient()
   const approved = agent.launch_status === 'approved'
   const modelCatalog = cachedModelCatalog(agent)
+  const [editing, setEditing] = useState(false)
+  const [editName, setEditName] = useState(agent.display_name)
+  const [editCommand, setEditCommand] = useState(agent.command.join(' '))
+  const [editArgs, setEditArgs] = useState(agent.args.join(' '))
+  const [editCwd, setEditCwd] = useState(agent.default_cwd ?? '')
+  const [editEnvText, setEditEnvText] = useState('')
+  const [clearEnv, setClearEnv] = useState(false)
   const discoverModels = useMutation({
     mutationFn: () => discoverACPAgentModels(agent.id, { noRetry: true }),
     onSuccess: (result) => {
@@ -334,6 +467,15 @@ function ACPAgentCard({
           <div className="truncate font-mono text-xs text-muted-foreground">
             {[...agent.command, ...agent.args].join(' ')}
           </div>
+          {agent.env_keys.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-1">
+              {agent.env_keys.map((key) => (
+                <Badge key={key} variant="outline" className="font-mono text-[10px]">
+                  {key}
+                </Badge>
+              ))}
+            </div>
+          ) : null}
           {agent.last_error ? (
             <div className="text-xs text-destructive">{agent.last_error}</div>
           ) : null}
@@ -354,11 +496,90 @@ function ACPAgentCard({
             <PlugZap className="mr-1 size-3.5" />
             {tx('探测连接', 'Probe')}
           </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={tx('编辑', 'Edit')}
+            onClick={() => {
+              setEditName(agent.display_name)
+              setEditCommand(agent.command.join(' '))
+              setEditArgs(agent.args.join(' '))
+              setEditCwd(agent.default_cwd ?? '')
+              setEditEnvText('')
+              setClearEnv(false)
+              setEditing((prev) => !prev)
+            }}
+          >
+            <Pencil className="size-4 text-muted-foreground" />
+          </Button>
           <Button type="button" variant="ghost" size="icon-sm" aria-label={tx('删除', 'Delete')} onClick={onDelete}>
             <Trash2 className="size-4 text-muted-foreground" />
           </Button>
         </div>
       </div>
+
+      {editing ? (
+        <form
+          className="grid gap-2.5 rounded-md border border-border/80 bg-muted/20 p-3 sm:grid-cols-2"
+          onSubmit={(event) => {
+            event.preventDefault()
+            const nextCmd = editCommand.trim().split(/\s+/).filter(Boolean)
+            const nextArgs = editArgs.trim().split(/\s+/).filter(Boolean)
+            if (!editName.trim() || nextCmd.length === 0) return
+            const parsedEnv = parseEnvText(editEnvText)
+            onToggle({
+              display_name: editName.trim(),
+              command: nextCmd,
+              args: nextArgs,
+              default_cwd: editCwd.trim() || null,
+              ...(clearEnv ? { clear_env: true } : parsedEnv ? { env: parsedEnv } : {}),
+            })
+            setEditing(false)
+          }}
+        >
+          <div className="space-y-1">
+            <Label className="text-xs">{tx('名称', 'Display name')}</Label>
+            <Input value={editName} onChange={(e) => setEditName(e.target.value)} required />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">{tx('默认目录', 'Default directory')}</Label>
+            <Input value={editCwd} onChange={(e) => setEditCwd(e.target.value)} />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">{tx('命令', 'Command')}</Label>
+            <Input value={editCommand} onChange={(e) => setEditCommand(e.target.value)} required />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-xs">{tx('参数', 'Args')}</Label>
+            <Input value={editArgs} onChange={(e) => setEditArgs(e.target.value)} />
+          </div>
+          <div className="space-y-1 sm:col-span-2">
+            <Label className="text-xs">
+              {tx('覆盖环境变量（每行 KEY=VALUE，留空保留原值）', 'Override env vars (KEY=VALUE per line, blank keeps existing)')}
+            </Label>
+            <textarea
+              rows={2}
+              className="w-full rounded-md border border-input bg-background px-2.5 py-1.5 font-mono text-xs outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              placeholder="GEMINI_API_KEY=..."
+              value={editEnvText}
+              onChange={(e) => setEditEnvText(e.target.value)}
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2">
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <input type="checkbox" checked={clearEnv} onChange={(e) => setClearEnv(e.target.checked)} />
+              <span>{tx('清空已保存环境变量', 'Clear saved env vars')}</span>
+            </label>
+            <div className="flex gap-1.5">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(false)}>
+                {tx('取消', 'Cancel')}
+              </Button>
+              <Button type="submit" size="sm">{tx('保存', 'Save')}</Button>
+            </div>
+          </div>
+        </form>
+      ) : null}
 
       <div className="space-y-2 border-t border-border/60 pt-3">
         <div className="flex flex-wrap items-center justify-between gap-2">

@@ -729,6 +729,7 @@ export function ChatCanvasPage() {
   const acpSession = useACPSession({
     workspaceId,
     sessionId: sessionId === "new" ? undefined : sessionId,
+    enableAutoDefault: true,
     ensureSessionId: async () => {
       if (!ensureACPSessionIdRef.current) {
         throw new Error("Session creator is not ready");
@@ -4406,7 +4407,7 @@ export function ChatCanvasPage() {
           graphTitle,
           learningNodeActive: Boolean(learningNode),
           learningNodeLabel: learningNode?.nodeLabel,
-          modelConnected: Boolean(activeGenerationProvider),
+          modelConnected: Boolean(activeGenerationProvider || acpSession.isActive),
           sessionClosed: sessionIsClosed,
           sessionTitle: currentSession?.title ?? translateUi("新会话", "New chat"),
           runtimeStats: isPhoneLayout && statsAvailable ? {
@@ -9407,6 +9408,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
         ) : null}
         {providers.isError ? <ComposerFeedback id={`${mentionMenuId}-provider`} notice={{ message: translateUi("未能载入模型配置", "Failed to load model configuration"), tone: "error", action: { label: translateUi("重新加载", "Reload"), onClick: () => void providers.refetch() } }} />
           : acpSession.isActive ? null
+          : !providers.isPending && !activeGenerationProvider && acpSession.approvedAgents.length > 0 ? <ComposerFeedback id={`${mentionMenuId}-provider`} notice={{ message: translateUi("请选择可用的模型", "Select an available model"), action: { label: translateUi("选择模型", "Select model"), onClick: () => setModelMenuOpen(true) } }} />
           : !providers.isPending && !activeGenerationProvider ? <ComposerFeedback id={`${mentionMenuId}-provider`} notice={{ message: generationMode === "image" ? translateUi("尚未配置绘图模型", "No image model configured") : translateUi("尚未配置对话模型", "No chat model configured"), action: { label: translateUi("配置模型", "Configure models"), onClick: configureModels } }} />
           : !providers.isPending && !discoveredModels?.isPending && !discoveredImageModels?.isPending && !activeGenerationModelId ? <ComposerFeedback id={`${mentionMenuId}-provider`} notice={{ message: translateUi("请选择可用的模型", "Select an available model"), action: { label: translateUi("选择模型", "Select model"), onClick: () => setModelMenuOpen(true) } }} /> : null}
         {closeSessionMutation.isPending ? <ComposerFeedback id={`${mentionMenuId}-closing`} notice={{ message: translateUi("正在结束学习会话…", "Ending learning conversation…") }} />
@@ -10087,9 +10089,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                   : tx("选择响应模式、思考力度和模型", "Select response mode, thinking effort, and model");
                const modelTriggerChipLabel =
                  acpSession.isActive
-                  ? acpSession.selectedModelId === '__acp_default__'
-                    ? tx("代理默认模型", "Agent default model")
-                    : acpSession.selectedModelId
+                  ? acpSession.selectedModelLabel || tx("代理默认模型", "Agent default model")
                   : generationMode === "image"
                   ? tx("绘图", "Image")
                    : responseMode === "fast"
@@ -10189,7 +10189,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                    layout={isPhoneLayout ? "inline" : "submenu"}
                    contentClassName="chat-model-menu"
                    groups={composerTextModelGroups}
-                   providerId={acpSession.isActive ? 'acp:' + acpSession.binding!.acp_agent_id : activeModelProvider?.id ?? ""}
+                   providerId={acpSession.isActive ? 'acp:' + acpSession.activeAgentId : activeModelProvider?.id ?? ""}
                    modelId={acpSession.isActive ? acpSession.selectedModelId : selectedModelId}
                    modelOnly={acpSession.isActive}
                    responseMode={responseMode}
@@ -10224,7 +10224,7 @@ ${detail.text!.trim()}` : detail.text!.trim(),
                    modelSearch={modelSearch}
                    onModelSearchChange={setModelSearch}
                    extraContent={
-                     acpSession.isActive ? (
+                     acpSession.binding ? (
                        <ACPSessionBar
                          agents={acpSession.approvedAgents} binding={acpSession.binding}
                          showEngine={false} showModel={false}

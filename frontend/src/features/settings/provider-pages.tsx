@@ -618,6 +618,7 @@ function ProvidersPageForm({ embedded }: { embedded: boolean }) {
         {roleFilter === "model" ? (
           <div className="border-b px-5">
             <AdvancedSettings
+              defaultOpen
               title={translateUi("ACP 接入", "ACP connections")}
               description={translateUi("连接本机代理，统一在对话模型选择器中使用其模型。", "Connect local agents and use their models in the conversation model picker.")}
             >

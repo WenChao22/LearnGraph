@@ -84,6 +84,17 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_PATH -Value (Split-Path -Parent $makensis)
 
+      - name: Run frontend ACP unit tests
+        shell: pwsh
+        run: |
+          Push-Location frontend
+          try {
+            npm.cmd ci --no-audit --no-fund
+            npx.cmd vitest run src/features/acp/ src/features/settings/acp-agents-settings.test.tsx
+          } finally {
+            Pop-Location
+          }
+
       - name: Build Windows installer (.exe)
         shell: pwsh
         run: |

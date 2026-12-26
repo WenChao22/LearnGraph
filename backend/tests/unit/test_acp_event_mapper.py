@@ -160,3 +160,36 @@ def test_event_mapper_handles_list_chunks_and_config_model_meta() -> None:
     assert any(e["type"] == "acp.session_meta" and e["key"] == "current_model" and e["value"] == "gpt-5" for e in meta_events)
     text, _ = mapper.finalize("completed")
     assert text == "Part 1 Part 2"
+
+
+def test_extract_session_models_prefers_config_options_over_legacy_models() -> None:
+    from app.services.acp.session_models import extract_session_models
+
+    extracted = extract_session_models(
+        {
+            "currentModelId": "gemini-4-neon-high",
+            "availableModels": [
+                {"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+                {"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"},
+            ],
+        },
+        [
+            {
+                "id": "model",
+                "name": "Model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini Neon"},
+                    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                ],
+            }
+        ],
+    )
+    assert extracted == {
+        "current_model": "gemini-4-neon",
+        "models": [
+            {"id": "gemini-4-neon", "name": "Gemini Neon"},
+            {"id": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+        ],
+    }

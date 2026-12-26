@@ -34,6 +34,7 @@ export function useRailConversationModel(
     groups: readonly ModelSelectorGroup[];
     providerId: string;
     modelId: string;
+    modelLabel?: string;
     active: boolean;
     busy: boolean;
     onSelect: (providerId: string, modelId: string) => Promise<boolean>;
@@ -305,9 +306,9 @@ export function useRailConversationModel(
           >
             <span>
               {externalModels?.active
-                ? externalModels.modelId === '__acp_default__'
+                ? externalModels.modelLabel || (externalModels.modelId === '__acp_default__'
                   ? translateUi("代理默认模型", "Agent default model")
-                  : externalModels.modelId
+                  : externalModels.modelId)
                 : responseMode === "fast"
                 ? translateUi("极速", "Fast")
                 : thinkingLabels[effectiveThinkingMode]}
